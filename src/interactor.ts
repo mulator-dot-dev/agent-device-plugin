@@ -38,7 +38,12 @@ export type MulatorPhoneSession = Readonly<{
   state?: MulatorPhoneState;
   /** The command's own signal: a caller that hangs up stops the calls still to be sent. */
   signal?: AbortSignal;
+  /** The pause between a fill's tries when its field went stale (1 s; tests make it short). */
+  fillRetryPauseMs?: number;
 }>;
+
+/** A fill's tries when the screen changed between its look and its fill: about 3 s in all. */
+const FILL_TRIES = 4;
 
 export function mulatorInteractor(session: MulatorPhoneSession): Interactor {
   return new MulatorInteractor(session);
@@ -165,7 +170,8 @@ class MulatorInteractor implements Interactor {
   /**
    * Mulator fills a field it names: the field under the point in a fresh look, by its ref. Its fill
    * taps the field, replaces its text (an empty text clears it) and reads the field back, so a fill
-   * that answers has seen its own field take the text.
+   * that answers has seen its own field take the text. A fill whose field went stale (the screen changed
+   * after the look) looks again and tries again, about 3 s in all; nothing was typed by the stale one.
    */
   async fill(x: number, y: number, text: string, delayMs?: number): Promise<FillBackendResult> {
     if (delayMs && delayMs > 0) {
@@ -175,22 +181,36 @@ class MulatorInteractor implements Interactor {
       );
     }
     const { elementAt } = await import('./snapshot.ts');
-    const look = await this.tool('ui_look', {});
-    if (look.isError) throw failure('fill', look);
-    const field = elementAt(look.structured, x, y, true);
-    if (!field?.ref) {
-      throw new AppError(
-        'COMMAND_FAILED',
-        `Mulator's phone shows no text field at ${point(x, y)}.`,
-        {
-          command: 'fill',
-          hint: 'Take a new snapshot and fill a field it lists, or press the field and type.',
-        },
-      );
+    // A ref names a field on one screen. When the screen changes between the look and the fill (an app
+    // still settling after its launch, as Settings on a new phone), Mulator answers `stale_ref` and types
+    // nothing; the field under the same point is then looked for again, and filled, up to FILL_TRIES times.
+    const pauseMs = this.session.fillRetryPauseMs ?? 1000;
+    for (let tries = 1; ; tries += 1) {
+      const look = await this.tool('ui_look', {});
+      if (look.isError) throw failure('fill', look);
+      const field = elementAt(look.structured, x, y, true);
+      if (!field?.ref) {
+        // after a stale ref, a screen that lists no field yet is the same screen still settling
+        if (tries > 1 && tries < FILL_TRIES) {
+          await sleep(pauseMs, undefined, { signal: this.session.signal });
+          continue;
+        }
+        throw new AppError(
+          'COMMAND_FAILED',
+          `Mulator's phone shows no text field at ${point(x, y)}.`,
+          {
+            command: 'fill',
+            hint: 'Take a new snapshot and fill a field it lists, or press the field and type.',
+          },
+        );
+      }
+      const ref = field.ref.startsWith('@') ? field.ref : `@${field.ref}`;
+      const result = await this.tool('ui_act', { steps: [`fill ${ref} ${JSON.stringify(text)}`] });
+      if (!result.isError) return { textEntryReadiness: 'focused-element' };
+      const code = (result.structured.error as { code?: unknown } | undefined)?.code;
+      if (code !== 'stale_ref' || tries >= FILL_TRIES) throw failure('fill', result);
+      await sleep(pauseMs, undefined, { signal: this.session.signal });
     }
-    const ref = field.ref.startsWith('@') ? field.ref : `@${field.ref}`;
-    await this.act([`fill ${ref} ${JSON.stringify(text)}`]);
-    return { textEntryReadiness: 'focused-element' };
   }
 
   /** One pass: a slow drag over most of the screen, its distance Mulator's own. */

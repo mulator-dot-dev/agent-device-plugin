@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from 'vitest';
 import { MulatorClient } from './client.ts';
-import { mockMulator } from './fake-mulator.fixtures.ts';
+import { mockMulator, SIGN_IN_LOOK } from './fake-mulator.fixtures.ts';
 import { mulatorInteractor } from './interactor.ts';
 import { MulatorPhoneState } from './phone-state.ts';
 import { mkdtempForTestSync } from './tmp-dir.fixtures.ts';
@@ -20,7 +20,7 @@ function interactorFor(
   });
   const state = new MulatorPhoneState();
   const phoneId = mulator.readyPhone(platform);
-  return { interactor: mulatorInteractor({ client, phoneId, platform, state }), state };
+  return { interactor: mulatorInteractor({ client, phoneId, platform, state, fillRetryPauseMs: 1 }), state };
 }
 
 const steps = (mulator: ReturnType<typeof mockMulator>) =>
@@ -58,6 +58,41 @@ test('a fill names the field under the point by its ref; an empty text clears it
   expect(steps(mulator)).toEqual([['fill @e2 "ada@example.com"'], ['fill @e3 ""']]);
   await expect(interactor.fill(201, 350, 'x')).rejects.toMatchObject({ code: 'COMMAND_FAILED' });
   await expect(interactor.fill(201, 194, 'x', 50)).rejects.toMatchObject({ code: 'UNSUPPORTED_OPERATION' });
+});
+
+// December 23's live run: Settings on a new iPhone stopped answering between the plugin's look and its fill,
+// and Mulator answered stale_ref (nothing typed). The fill looks again under the same point and tries again.
+const stale = { text: 'Step 1 (fill @e2 …) failed: @e2 is not on the screen any more (it was last on screen 2; the screen is now 3).', isError: true, structured: { ok: false, error: { code: 'stale_ref', step: 1 } } };
+const filled = { text: '1 step done in 0.4 s', structured: { ok: true, notes: [], steps: [{ i: 1, op: 'fill' }] } };
+const lookOf = (elements: unknown[]) => ({ text: 'Demo · Sign In · iPhone 17 Pro · screen 3', structured: { ok: true, screen_version: 3, ...SIGN_IN_LOOK, elements } });
+
+test('a fill whose field went stale looks again and fills again; nothing else is retried', async () => {
+  const answers = [stale, filled];
+  const mulator = mockMulator({ toolAnswers: { ui_act: () => answers.shift()! } });
+  const { interactor } = interactorFor(mulator);
+  expect(await interactor.fill(201, 194, 'ada@example.com')).toEqual({ textEntryReadiness: 'focused-element' });
+  expect(steps(mulator)).toEqual([['fill @e2 "ada@example.com"'], ['fill @e2 "ada@example.com"']]);
+  expect(mulator.seen.filter((r) => r.path.endsWith('/tools/ui_look'))).toHaveLength(2);
+
+  const refused = mockMulator({ toolAnswers: { ui_act: () => ({ text: 'Step 1 (fill @e2 …) failed: the field takes no text.', isError: true, structured: { ok: false, error: { code: 'not_editable' } } }) } });
+  await expect(interactorFor(refused).interactor.fill(201, 194, 'x')).rejects.toMatchObject({ code: 'COMMAND_FAILED', details: { mulatorCode: 'not_editable' } });
+  expect(steps(refused)).toHaveLength(1);
+});
+
+test('after a stale fill, a screen still settling (no field yet) is read again until the field is back', async () => {
+  const looks = [lookOf(SIGN_IN_LOOK.elements as unknown[]), lookOf([]), lookOf(SIGN_IN_LOOK.elements as unknown[])];
+  const acts = [stale, filled];
+  const mulator = mockMulator({ toolAnswers: { ui_look: () => looks.shift()!, ui_act: () => acts.shift()! } });
+  const { interactor } = interactorFor(mulator);
+  await interactor.fill(201, 194, 'ada@example.com');
+  expect(steps(mulator)).toEqual([['fill @e2 "ada@example.com"'], ['fill @e2 "ada@example.com"']]);
+});
+
+test('a field stale at every try is refused after 4 fills with the phone\'s reason', async () => {
+  const mulator = mockMulator({ toolAnswers: { ui_act: () => stale } });
+  const { interactor } = interactorFor(mulator);
+  await expect(interactor.fill(201, 194, 'x')).rejects.toMatchObject({ code: 'COMMAND_FAILED', details: { mulatorCode: 'stale_ref' } });
+  expect(steps(mulator)).toHaveLength(4);
 });
 
 test('apps open by bundle id with their launch arguments, links open as links, and close terminates', async () => {

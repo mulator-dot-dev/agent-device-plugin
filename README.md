@@ -73,7 +73,7 @@ With agent-device 0.22.10, on both iOS and Android:
 
 Some commands work differently or are refused:
 
-- `fill` finds the field at the point, then replaces its text at once, so `fill --delay-ms` is refused; `focus` the field and `type --delay-ms` to type one character at a time.
+- `fill` finds the field at the point, then replaces its text at once, so `fill --delay-ms` is refused; `focus` the field and `type --delay-ms` to type one character at a time. If the screen changes between finding the field and filling it (an app still settling after its launch), `fill` finds the field again and tries again, for about 3 seconds.
 - `close` ends the agent-device session, and with it the phone; the next device command starts a new phone.
 - `scroll` takes no amount, `--pixels` or `--duration-ms`. `screenshot --pixel-density` is refused.
 - `orientation portrait-upside-down` and `orientation auto`, `settings locale`, the clipboard, `apps`, app state, `alert`, `keyboard`, `record`, gestures beyond scroll, network inspection, port reverse, reading a setting, and the settings not listed above are refused. Each refusal says why, so you never get a false success.
